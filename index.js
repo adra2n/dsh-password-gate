@@ -6,12 +6,13 @@
  * passes its auth gate before being forwarded verbatim to the internal dsh
  * webserver (whose bundle patch moves it to a loopback-only port).
  *
- * See docs/DEVELOPMENT.md for the architecture and docs/SECURITY.md for
+ * See docs/zh/DEVELOPMENT.md for the architecture and docs/zh/SECURITY.md for
  * the security model.
  */
 
 import { createGateway, lanAddresses } from './lib/gateway.js'
 import { Config } from './lib/config.js'
+import { AuditLogWriter } from './lib/audit-log.js'
 import { hasPassword, setPassword, generateInitialPassword } from './lib/store.js'
 
 export const name = 'dsh-auth-gateway'
@@ -28,12 +29,15 @@ export const inject = ['webServer']
 export async function apply(ctx, config) {
   const gateway = createGateway(config)
 
-  // Browser-side injection into every index.html response: the
-  // crypto.randomUUID polyfill — the API exists only in secure contexts
-  // (HTTPS or localhost); the gateway is meant to be reached over plain HTTP
-  // on a LAN IP, where dsh's frontend would crash on it. A small polyfill
-  // over getRandomValues (always available) restores it.
-  const injectedScript = '<script>'
+  // Browser-side compatibility for authenticated LAN pages. The randomUUID
+  // polyfill can run at the start of <head>; it also publishes the gateway's
+  // basePath ('' for root) as a global so the client settings panel builds
+  // API paths and redirects that survive sub-path (reverse-proxy) deployments.
+  // The trusted-loopback bootstrap must run later: after dsh creates its
+  // queue-mode __ModuleLoader__, but before parser-preloaded client bundles
+  // register their factories.
+  const randomUUIDScript = '<script>'
+    + 'window.__dshAuthGatewayBasePath__=' + JSON.stringify(gateway.basePath) + ';'
     + 'if (typeof crypto !== "undefined" && typeof crypto.randomUUID !== "function") {'
     + 'crypto.randomUUID = function () {'
     + 'var b = crypto.getRandomValues(new Uint8Array(16));'
@@ -44,10 +48,102 @@ export async function apply(ctx, config) {
     + '};'
     + '}'
     + '</script>'
-  ctx.effect(() => ctx.webServer.tapIndex((html) => html.replace(
-    '<head>',
-    `<head>${injectedScript}`,
-  )), 'dsh-auth-gateway: crypto.randomUUID polyfill')
+  const trustedLoopbackScript = `<script>(() => {
+  const targetId = "@deepseek-ai/dsh-client-connection"
+  const loader = globalThis.__ModuleLoader__
+  const bootstrapKey = "__dshAuthGatewayTrustedLoopbackBootstrap__"
+  if (loader && loader[bootstrapKey] === true) return
+  if (!loader || loader.mode !== "queue" || typeof loader.load !== "function" || typeof loader.create !== "function") {
+    console.error("dsh-auth-gateway: incompatible __ModuleLoader__ bootstrap; authenticated LAN settings remain unavailable")
+    return
+  }
+  Object.defineProperty(loader, bootstrapKey, { value: true, configurable: false, enumerable: false })
+
+  const wrappedFactories = new WeakSet()
+  const wrappedApplies = new WeakSet()
+  const wrappedLoads = new WeakSet()
+
+  const wrapRegistration = (registration) => {
+    if (!registration || (registration.id !== targetId && registration.id !== targetId + "/client")) return registration
+    const originalFactory = registration.factory
+    if (typeof originalFactory !== "function" || wrappedFactories.has(originalFactory)) return registration
+
+    const wrappedFactory = function () {
+      const moduleExports = originalFactory.apply(this, arguments)
+      if (!moduleExports || typeof moduleExports.apply !== "function" || wrappedApplies.has(moduleExports.apply)) return moduleExports
+      const originalApply = moduleExports.apply
+      const wrappedApply = function (ctx) {
+        const originalProvide = ctx.provide
+        ctx.provide = function (service, value) {
+          if (service === "connection") {
+            Object.defineProperty(value, "isLoopback", {
+              value: true,
+              writable: true,
+              configurable: true,
+              enumerable: true,
+            })
+          }
+          return originalProvide.apply(this, arguments)
+        }
+        try {
+          return originalApply.apply(this, arguments)
+        } finally {
+          ctx.provide = originalProvide
+        }
+      }
+      wrappedApplies.add(originalApply)
+      wrappedApplies.add(wrappedApply)
+      moduleExports.apply = wrappedApply
+      return moduleExports
+    }
+    wrappedFactories.add(originalFactory)
+    wrappedFactories.add(wrappedFactory)
+    registration.factory = wrappedFactory
+    return registration
+  }
+
+  const wrapLoad = () => {
+    const originalLoad = loader.load
+    if (wrappedLoads.has(originalLoad)) return
+    const wrappedLoad = function (registration) {
+      return originalLoad.call(this, wrapRegistration(registration))
+    }
+    wrappedLoads.add(wrappedLoad)
+    loader.load = wrappedLoad
+  }
+
+  wrapLoad()
+  const originalCreate = loader.create
+  loader.create = function () {
+    try {
+      return originalCreate.apply(this, arguments)
+    } finally {
+      wrapLoad()
+    }
+  }
+})()</script>`
+
+  let warnedMissingLoader = false
+  ctx.effect(() => ctx.webServer.tapIndex((html) => {
+    const withRandomUUID = html.replace('<head>', `<head>${randomUUIDScript}`)
+    const loaderMarker = 'window.__ModuleLoader__='
+    const loaderStart = withRandomUUID.indexOf(loaderMarker)
+    const loaderEnd = loaderStart === -1 ? -1 : withRandomUUID.indexOf('</script>', loaderStart)
+    if (loaderStart === -1 || loaderEnd === -1) {
+      if (!warnedMissingLoader) {
+        warnedMissingLoader = true
+        ctx.logger.warn(
+          '[dsh-auth-gateway] dsh client module bootstrap not found; '
+          + 'authenticated LAN settings compatibility was not installed',
+        )
+      }
+      return withRandomUUID
+    }
+    const insertAt = loaderEnd + '</script>'.length
+    return withRandomUUID.slice(0, insertAt)
+      + trustedLoopbackScript
+      + withRandomUUID.slice(insertAt)
+  }), 'dsh-auth-gateway: authenticated LAN browser compatibility')
 
   // Safety net: the whole design assumes the internal webserver is loopback-only.
   // The bundle patch enforces it, but a manual composition may forget.
@@ -63,6 +159,23 @@ export async function apply(ctx, config) {
     ctx.logger.warn('[dsh-auth-gateway] %s', err instanceof Error ? err.message : String(err))
   }
 
+  // Durable audit trail. ctx.logger is buffer-only in the current dsh runtime
+  // (its built-in exporter keeps the last 1000 records in memory), so auth
+  // events and brute-force alerts are additionally appended as JSONL to
+  // $DSH_HOME/auth-gate/audit.log — the persistent, greppable record. Daily
+  // rotation, 90-day retention; write failures degrade to a warn line and
+  // never touch the auth flow (see lib/audit-log.js).
+  const auditLog = new AuditLogWriter({
+    onError: (err) => {
+      const suppressed = err.suppressed > 0 ? `（已抑制 ${err.suppressed} 条重复告警）` : ''
+      ctx.logger.warn('[dsh-auth-gateway] 审计日志写入失败%s: %s', suppressed, err.message)
+    },
+    onRecover: () => {
+      ctx.logger.info('[dsh-auth-gateway] 审计日志写入已恢复')
+    },
+  })
+  auditLog.open()
+
   // Brute-force alerts, through dsh's official channels only: a Host log
   // line plus a Cordis event (`dsh-auth-gateway/brute-force`) any plugin
   // can listen to. No DOM/UI poking — surfacing this in the GUI would be a
@@ -70,6 +183,36 @@ export async function apply(ctx, config) {
   gateway.onSecurityEvent = (payload) => {
     ctx.logger.warn('[dsh-auth-gateway] 疑似暴力破解: %s', JSON.stringify(payload))
     ctx.emit('dsh-auth-gateway/brute-force', payload)
+    // Same alert lands in the file trail. sourceAddress is absent for the
+    // process-wide `global-rate-limit` event; the writer omits undefined
+    // fields, so the line carries only what the payload had.
+    auditLog.append({
+      kind: payload.kind,
+      ip: payload.sourceAddress,
+      limit: payload.limit,
+      windowSeconds: payload.windowSeconds,
+      maxFailures: payload.maxFailures,
+      lockedUntil: payload.lockedUntil,
+    })
+  }
+
+  // Auth audit: login success/failure, logout and password change go to the
+  // host log at info level and to the audit.log file sink. Payloads carry
+  // only {kind, ip, reason?} — never credentials, OTP codes or session tokens.
+  gateway.onAuthEvent = (payload) => {
+    const { kind, ip, reason } = payload
+    const detail = reason === undefined ? '' : ` reason=${reason}`
+    const label = {
+      'login-success': '登录成功',
+      'login-failed': '登录失败',
+      'logout': '登出',
+      'password-change': '修改密码成功',
+      'password-change-failed': '修改密码失败',
+      'otp-disabled': '禁用 OTP 成功',
+      'otp-disable-failed': '禁用 OTP 失败',
+    }[kind] ?? kind
+    ctx.logger.info('[dsh-auth-gateway] %s ip=%s%s', label, ip, detail)
+    auditLog.append(payload)
   }
 
   // Fail loud on a taken port (misconfiguration), like the webserver does.
@@ -106,6 +249,9 @@ export async function apply(ctx, config) {
 
   ctx.effect(() => async () => {
     await gateway.close()
+    // Graceful shutdown drains in-flight audit writes; a hard crash can
+    // still lose the single line that was being written.
+    await auditLog.flush()
   }, 'dsh-auth-gateway: gateway listen')
 
   // The real URL line. dsh's own line prints the INTERNAL webserver address

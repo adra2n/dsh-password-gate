@@ -374,7 +374,7 @@ function UserSettingsPanel({ api, t }) {
           margin: '0 0 4px', fontSize: '16px', lineHeight: '24px', fontWeight: 500,
           color: T.textPrimary, display: 'flex', alignItems: 'center', gap: '8px',
         }}>
-          <span>⚙️</span>{t('nav')}
+          {t('nav')}
         </h3>
         <p style={{ ...DESC, margin: '0 0 16px' }}>{t('header.desc')}</p>
 
@@ -564,8 +564,52 @@ function UserSettingsPanel({ api, t }) {
   )
 }
 
-/** Services this plugin's apply() actually uses (ctx.slots, ctx.locale). */
-const inject = ['slots', 'locale']
+/** Services this plugin's apply() actually uses (ctx.slots, ctx.locale,
+ * ctx.connection — declared so the LAN trust getter install below is a
+ * legitimate Cordis service access rather than an undeclared read). */
+const inject = ['slots', 'locale', 'connection']
+
+/**
+ * LAN trust through the official plugin seam.
+ *
+ * dsh computes `connection.isLoopback` once from `location.hostname` when the
+ * connection plugin applies; every settings consumer snapshots it for its
+ * host/memory persistence decision. Behind a reverse proxy or LAN IP that
+ * value is false, so Models / Credentials / locale preferences fall back to
+ * per-browser memory — even though the gateway has already authenticated the
+ * page and rewrites Host/Origin to loopback server-side.
+ *
+ * The previous fix wrapped the module loader to intercept
+ * `ctx.provide('connection', ...)`; that global surgery broke coexisting
+ * plugins (dsh-better-sidebar's service registration chain). This version
+ * stays on the official seam: declare `connection` in inject, then install a
+ * getter that always reports trusted. A getter (not a plain write) is used so
+ * a consumer whose apply ran before ours still reads true afterwards.
+ */
+function installLanTrust(ctx) {
+  if (typeof location === 'undefined' || !location.hostname) return
+  const hn = location.hostname
+  const loopback = hn === 'localhost' || hn === '127.0.0.1' || hn === '::1'
+    || hn === '[::1]' || hn === '0.0.0.0'
+  if (loopback) return // hostname detection already yields true
+  let handle
+  try {
+    handle = ctx.connection
+  } catch {
+    return // connection not injected this boot — nothing to mark
+  }
+  if (!handle || Object.getOwnPropertyDescriptor(handle, 'isLoopback')?.get) return
+  Object.defineProperty(handle, 'isLoopback', {
+    get: () => true,
+    set: () => {},
+    configurable: true,
+    enumerable: true,
+  })
+}
+
+// settings.section has no icon field; the shell renders its own fallback.
+// We register the section the standard way (ctx.slots.inject) and leave the
+// chrome alone — no DOM probing, no style injection.
 
 /**
  * Gateway basePath ('' for root, '/dsh' for sub-path deployments), published
@@ -577,6 +621,7 @@ const inject = ['slots', 'locale']
 const BASE = (typeof window !== 'undefined' && window.__dshAuthGatewayBasePath__) || ''
 
 function apply(ctx) {
+  installLanTrust(ctx)
   // Dictionaries for the settings section: registered under our own
   // namespace so the slot's `t` seat follows the dsh UI language.
   ctx.locale.register(NS, { zh, en })

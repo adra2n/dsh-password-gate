@@ -14,12 +14,14 @@ DST="${DSH_PROFILE_DIR:-$HOME/.dsh/profiles/web}/node_modules/dsh-auth-gateway"
 JS_FILES=(
   lib/audit-log.js
   lib/config.js
+  lib/lan-trust-script.js
   lib/forward.js
   lib/gateway.js
   lib/gateway-otp.js
   lib/login-page.js
   lib/onboarding-page.js
   lib/otp-page.js
+  lib/paths.js
 )
 
 ALL_FILES=("${JS_FILES[@]}" cordis.patch.yml)

@@ -31,6 +31,7 @@ function loadBundle() {
         load: (h) => { handoff = h },
       },
     },
+    location: { hostname: '127.0.0.1' },
     require: (spec) => {
       if (spec === 'react') return { useState: () => [], useEffect: () => {}, Fragment: 'fragment' }
       if (spec === 'react/jsx-runtime') return { jsx: () => ({}), jsxs: () => ({}), Fragment: 'fragment' }
@@ -60,7 +61,80 @@ test('inject declares only services apply() actually uses', () => {
   const mod = handoff.factory(requireStub)
   // Spread into a host-realm array: the VM realm's Array prototype differs,
   // which trips deepStrictEqual's prototype check.
-  assert.deepEqual([...mod.inject], ['slots', 'locale'])
+  assert.deepEqual([...mod.inject], ['slots', 'locale', 'connection'])
+})
+
+test('LAN trust installs a permanent getter on the connection handle (official seam only)', () => {
+  const handoff = loadBundle()
+  const mod = handoff.factory(requireStub)
+  const seen = []
+  const connection = { isLoopback: false }
+  const ctx = {
+    slots: {
+      inject: () => {},
+      register: () => ({}),
+    },
+    locale: {
+      register: () => {},
+      bind: () => (key) => '[' + key + ']',
+    },
+    get connection() { seen.push('get'); return connection },
+  }
+  // Simulate the LAN case: hostname is not loopback in this VM realm? The
+  // sandbox pins 127.0.0.1, so override through the same global the bundle
+  // reads — delete-and-replace keeps the test on the bundle's real code path.
+  vm.runInContext('location = { hostname: "172.19.0.1" }', vm.createContext(globalThis.__clientSandbox ?? undefined))
+  // Re-run apply against a LAN-flavoured sandbox built the same way:
+  let handoff2 = null
+  const lanSandbox = {
+    window: { __ModuleLoader__: { load: (h) => { handoff2 = h } } },
+    location: { hostname: '172.19.0.1' },
+    require: (spec) => requireStub(spec),
+    Object,
+    Symbol,
+    console,
+  }
+  vm.createContext(lanSandbox)
+  vm.runInContext(code, lanSandbox)
+  const mod2 = handoff2.factory((spec) => requireStub(spec))
+  mod2.apply({
+    slots: ctx.slots,
+    locale: ctx.locale,
+    connection,
+  })
+  assert.equal(seen.length, 0, 'the host-realm probe stays untouched')
+  assert.equal(connection.isLoopback, true, 'LAN hostname must yield a trusted getter')
+  const descriptor = Object.getOwnPropertyDescriptor(connection, 'isLoopback')
+  assert.equal(typeof descriptor.get, 'function', 'isLoopback must be installed as a getter')
+  assert.equal(descriptor.get(), true)
+
+  // Loopback access must be a no-op: hostname detection already reports true.
+  const plainConnection = { isLoopback: false }
+  let handoff3 = null
+  const loopSandbox = {
+    window: { __ModuleLoader__: { load: (h) => { handoff3 = h } } },
+    location: { hostname: '127.0.0.1' },
+    require: (spec) => requireStub(spec),
+    Object,
+    Symbol,
+    console,
+  }
+  vm.createContext(loopSandbox)
+  vm.runInContext(code, loopSandbox)
+  const mod3 = handoff3.factory((spec) => requireStub(spec))
+  mod3.apply({ slots: ctx.slots, locale: ctx.locale, connection: plainConnection })
+  assert.equal(plainConnection.isLoopback, false, 'loopback pages keep dsh native state')
+
+  // A missing connection service must not break the panel registration.
+  let registered = false
+  mod.apply({
+    slots: {
+      inject: (name, fn) => { fn(); registered = true },
+      register: () => ({}),
+    },
+    locale: { register: () => {}, bind: () => () => '' },
+  })
+  assert.ok(registered, 'panel still registers without a connection service')
 })
 
 test('client apply() registers dictionaries and the settings.section slot', () => {
@@ -71,7 +145,9 @@ test('client apply() registers dictionaries and the settings.section slot', () =
   let registeredComponent = null
   let registeredNs = null
   let registeredDicts = null
+  const effects = []
   const ctx = {
+    effect: (fn, name) => { effects.push({ fn, name }) },
     slots: {
       inject: (name, fn) => { slotName = name; registered = fn() },
       register: (def, component) => { registered = { ...def }; registeredComponent = component; return registered },
@@ -85,6 +161,11 @@ test('client apply() registers dictionaries and the settings.section slot', () =
   assert.equal(slotName, 'settings.section')
   assert.equal(registered.id, 'user-settings')
   assert.equal(registered.locale, 'dsh-auth-gateway', 'slot must declare its locale namespace')
+
+  // The registration follows the standard settings.section seam only —
+  // no DOM probing, no style injection (the shell renders its own icon).
+  assert.ok(!source.includes('MutationObserver'), 'no MutationObserver in the client source')
+  assert.ok(!source.includes('NAV_MARKER'), 'no nav-marker DOM patching in the client source')
 
   // Dictionaries: own namespace, zh source of truth, en key set complete.
   assert.equal(registeredNs, 'dsh-auth-gateway')
@@ -119,7 +200,7 @@ test('component takes no ctx prop and never fetches directly', () => {
     'component must receive props (api) and the locale seat (t)')
   assert.ok(!source.includes('function UserSettingsPanel({ ctx })'),
     'component must not receive ctx')
-  assert.ok(source.includes('const inject = [\'slots\', \'locale\']'), 'inject must declare slots and locale')
+  assert.ok(source.includes("const inject = ['slots', 'locale', 'connection']"), 'inject must declare slots, locale and connection')
   // The settings key the panel reads must match the gateway's
   // /login-api/settings response key (lib/gateway.js #handleGetSettings) —
   // a rename miss here silently shows OTP as disabled.

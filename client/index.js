@@ -415,7 +415,7 @@ window.__ModuleLoader__.load({
 		  }
 		  return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
 		    /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: { paddingTop: "4px" }, children: [
-		      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("h3", { style: {
+		      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", { style: {
 		        margin: "0 0 4px",
 		        fontSize: "16px",
 		        lineHeight: "24px",
@@ -424,10 +424,7 @@ window.__ModuleLoader__.load({
 		        display: "flex",
 		        alignItems: "center",
 		        gap: "8px"
-		      }, children: [
-		        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "\u2699\uFE0F" }),
-		        t("nav")
-		      ] }),
+		      }, children: t("nav") }),
 		      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { style: { ...DESC, margin: "0 0 16px" }, children: t("header.desc") }),
 		      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: CARD, children: [
 		        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "4px" }, children: [
@@ -663,9 +660,30 @@ window.__ModuleLoader__.load({
 		    ] })
 		  ] });
 		}
-		var inject = ["slots", "locale"];
+		var inject = ["slots", "locale", "connection"];
+		function installLanTrust(ctx) {
+		  if (typeof location === "undefined" || !location.hostname) return;
+		  const hn = location.hostname;
+		  const loopback = hn === "localhost" || hn === "127.0.0.1" || hn === "::1" || hn === "[::1]" || hn === "0.0.0.0";
+		  if (loopback) return;
+		  let handle;
+		  try {
+		    handle = ctx.connection;
+		  } catch {
+		    return;
+		  }
+		  if (!handle || Object.getOwnPropertyDescriptor(handle, "isLoopback")?.get) return;
+		  Object.defineProperty(handle, "isLoopback", {
+		    get: () => true,
+		    set: () => {
+		    },
+		    configurable: true,
+		    enumerable: true
+		  });
+		}
 		var BASE = typeof window !== "undefined" && window.__dshAuthGatewayBasePath__ || "";
 		function apply(ctx) {
+		  installLanTrust(ctx);
 		  ctx.locale.register(NS, { zh, en });
 		  const t = ctx.locale.bind(NS);
 		  const api = {

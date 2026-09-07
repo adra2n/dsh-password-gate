@@ -15,20 +15,63 @@ import { Config } from './lib/config.js'
 import { AuditLogWriter } from './lib/audit-log.js'
 import { hasPassword, setPassword, generateInitialPassword } from './lib/store.js'
 import { buildLanTrustScript } from './lib/lan-trust-script.js'
+import { createCachedSecretReader } from './lib/upstream-auth.js'
 
 export const name = 'dsh-auth-gateway'
 
 export { Config }
 
-/** The gateway needs the real web server running (its port is the upstream). */
-export const inject = ['webServer']
+/**
+ * The gateway needs the real web server running (its port is the upstream).
+ * `credentials` is the official record service: on dsh ≥ 0.1.2 the internal
+ * webserver enforces BrowserAuth, and its signing secret lives in the
+ * `client-connection/browser-session` record — the same record dsh's own
+ * BrowserAuth reads and writes through this service.
+ */
+export const inject = ['webServer', 'credentials']
+
+/** The credential record dsh persists its upstream browser-session secret in. */
+const UPSTREAM_RECORD_KEY = 'client-connection/browser-session'
+
+/**
+ * Build the upstream browser-auth secret source (see
+ * createCachedSecretReader in lib/upstream-auth.js for the caching and
+ * retry semantics). `secret` is the synchronous reader handed down to the
+ * forwarder; `warm` is awaited before the gateway listens so the first
+ * forwarded request can never race ahead of the cache. On dsh ≤ 0.1.1 the
+ * record service lacks readRecord → undefined source → verbatim forwarding,
+ * byte-for-byte the pre-0.1.2 behavior.
+ * @param {import('@deepseek-ai/cordis').Context} ctx
+ */
+function upstreamSecretReader(ctx) {
+  if (typeof ctx.credentials?.readRecord !== 'function') {
+    return { secret: () => undefined, warm: () => Promise.resolve() }
+  }
+  return createCachedSecretReader({
+    key: UPSTREAM_RECORD_KEY,
+    readRecord: (key) => ctx.credentials.readRecord(key),
+    onError: (err) => {
+      // Transient read failure: keep the last known secret so forwarding
+      // keeps working; a truly revoked secret surfaces as upstream 401s
+      // (visible) rather than a silent gateway-side refusal.
+      ctx.logger.warn('[dsh-auth-gateway] 读取 upstream browser-session 密钥失败: %s',
+        err instanceof Error ? err.message : String(err))
+    },
+  })
+}
 
 /**
  * @param {import('@deepseek-ai/cordis').Context} ctx
  * @param {object} [config] - plugin config from the composition
  */
 export async function apply(ctx, config) {
-  const gateway = createGateway(config)
+  const upstream = upstreamSecretReader(ctx)
+  // Populate the upstream browser-auth secret cache BEFORE the gateway
+  // listens: the first forwarded request must never race ahead of the read
+  // (fire-and-forget warm-up could cost one visible upstream 401). A failed
+  // or absent read still resolves — no secret means verbatim forwarding.
+  await upstream.warm()
+  const gateway = createGateway(config, { upstreamSecretReader: upstream.secret })
 
   // Browser-side compatibility for authenticated pages. The randomUUID
   // polyfill can run at the start of <head>; it also publishes the gateway's
@@ -86,9 +129,9 @@ export async function apply(ctx, config) {
   // Durable audit trail. ctx.logger is buffer-only in the current dsh runtime
   // (its built-in exporter keeps the last 1000 records in memory), so auth
   // events and brute-force alerts are additionally appended as JSONL to
-  // $DSH_HOME/auth-gate/audit.log — the persistent, greppable record. Daily
-  // rotation, 90-day retention; write failures degrade to a warn line and
-  // never touch the auth flow (see lib/audit-log.js).
+  // $DSH_HOME/auth-gateway/log/audit.log — the persistent, greppable record.
+  // Daily rotation, 90-day retention; write failures degrade to a warn line
+  // and never touch the auth flow (see lib/audit-log.js).
   const auditLog = new AuditLogWriter({
     onError: (err) => {
       const suppressed = err.suppressed > 0 ? `（已抑制 ${err.suppressed} 条重复告警）` : ''
